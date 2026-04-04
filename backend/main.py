@@ -1,29 +1,38 @@
 """
-ClearScript Backend v1.2.0
+ClearScript Backend v1.3.0
 Pipeline:
-  Audio chunks (WebM) → Google STT (transcription, explicit language code)
-                       → Gemini 3 Flash (translation only)
-                       → WebSocket → React UI
+  Audio chunks (WebM/Opus) → ffmpeg (convert to PCM 16kHz) → Vosk (transcription, offline)
+                            → Gemini 3 Flash (translation only)
+                            → WebSocket → React UI
 
-Google STT handles language-accurate transcription.
-Gemini handles translation only — faster, no audio processing overhead.
+Vosk: fully offline, no billing, explicit language models (hi / en-us)
+Gemini: translation only (text-to-text, fast)
 """
 
 import asyncio
+import io
 import json
 import logging
 import os
+import subprocess
 import time
 import uuid
 from typing import Dict, Set
 
+import static_ffmpeg
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from google.cloud import speech
 import google.generativeai as genai
+from vosk import Model, KaldiRecognizer, SetLogLevel
 
 load_dotenv()
+
+# Silence Vosk internal logs
+SetLogLevel(-1)
+
+# Ensure static ffmpeg binary is on PATH
+static_ffmpeg.add_paths()
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -43,30 +52,36 @@ logger = logging.getLogger(__name__)
 genai.configure(api_key=os.getenv("GEMINI_API_KEY", ""))
 GEMINI_MODEL = "gemini-3-flash-preview"
 
-# ─── Language code map: human-readable → BCP-47 for Google STT ───────────────
-LANGUAGE_CODES: Dict[str, str] = {
-    "Hindi":              "hi-IN",
-    "English":            "en-US",
-    "Spanish":            "es-ES",
-    "French":             "fr-FR",
-    "German":             "de-DE",
-    "Italian":            "it-IT",
-    "Portuguese":         "pt-BR",
-    "Chinese (Simplified)": "zh-CN",
-    "Japanese":           "ja-JP",
-    "Korean":             "ko-KR",
-    "Arabic":             "ar-SA",
-    "Russian":            "ru-RU",
-    "Dutch":              "nl-NL",
-    "Turkish":            "tr-TR",
-    "Bengali":            "bn-BD",
-    "Urdu":               "ur-PK",
-    "Tamil":              "ta-IN",
-    "Telugu":             "te-IN",
+# ─── Vosk model paths ─────────────────────────────────────────────────────────
+BASE_DIR = os.path.dirname(__file__)
+VOSK_MODELS_DIR = os.path.join(BASE_DIR, "models")
+
+# Map language name → (model folder, vosk language tag)
+VOSK_MODEL_MAP: Dict[str, str] = {
+    "Hindi":   "vosk-model-small-hi-0.22",
+    "English": "vosk-model-small-en-us-0.15",
 }
 
+# Preloaded Vosk models — loaded once at startup
+_vosk_models: Dict[str, Model] = {}
+
+SAMPLE_RATE = 16000   # Vosk requires 16kHz PCM
+
+
+def _load_vosk_models() -> None:
+    """Load all available Vosk models into memory at startup."""
+    for lang, folder in VOSK_MODEL_MAP.items():
+        path = os.path.join(VOSK_MODELS_DIR, folder)
+        if os.path.isdir(path):
+            logger.info(f"Loading Vosk model: {lang} ← {folder}")
+            _vosk_models[lang] = Model(path)
+            logger.info(f"Vosk model ready: {lang}")
+        else:
+            logger.warning(f"Vosk model not found: {path}")
+
+
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.2.0")
+app = FastAPI(title="ClearScript Backend", version="1.3.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -76,8 +91,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# session_id → active UI WebSocket connections
 ui_connections: Dict[str, Set[WebSocket]] = {}
+
+
+@app.on_event("startup")
+async def startup_event() -> None:
+    loop = asyncio.get_event_loop()
+    await loop.run_in_executor(None, _load_vosk_models)
+    logger.info("All Vosk models loaded.")
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -93,88 +114,77 @@ async def broadcast_to_ui(session_id: str, message: dict) -> None:
         ui_connections[session_id] -= dead
 
 
-def get_language_code(language_name: str) -> str:
-    """Map human-readable language name to BCP-47 code for Google STT."""
-    return LANGUAGE_CODES.get(language_name, "en-US")
+# ─── Audio conversion: WebM/Opus → PCM 16kHz mono s16le ─────────────────────
 
-
-# ─── Google STT: Transcription ────────────────────────────────────────────────
-
-async def transcribe_with_google_stt(
-    audio_data: bytes,
-    source_language: str,
-) -> str:
+def convert_webm_to_pcm(webm_data: bytes) -> bytes:
     """
-    Transcribe audio using Google Speech-to-Text with explicit BCP-47 language code.
-    Runs in thread pool to avoid blocking the async event loop.
-    Falls back to Gemini transcription if STT API is unavailable.
-
-    Returns the transcript string, or empty string if no speech detected.
+    Convert WebM/Opus browser audio to raw PCM s16le at 16kHz mono.
+    Uses ffmpeg (static binary — no system install required).
     """
-    language_code = get_language_code(source_language)
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-y",
+            "-i", "pipe:0",
+            "-ar", str(SAMPLE_RATE),
+            "-ac", "1",
+            "-f", "s16le",
+            "pipe:1",
+        ],
+        input=webm_data,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg conversion failed: {proc.stderr.decode()[:200]}")
+    return proc.stdout
 
-    def _stt_sync() -> str:
-        client = speech.SpeechClient()
 
-        recognition_config = speech.RecognitionConfig(
-            encoding=speech.RecognitionConfig.AudioEncoding.WEBM_OPUS,
-            sample_rate_hertz=48000,      # WebM/Opus from browser is 48kHz
-            language_code=language_code,
-            enable_automatic_punctuation=True,
-            model="latest_long",          # Best accuracy for conversational speech
-        )
+# ─── Vosk: Transcription (offline, no billing) ───────────────────────────────
 
-        audio = speech.RecognitionAudio(content=audio_data)
-        response = client.recognize(config=recognition_config, audio=audio)
-        if response.results:
-            return " ".join(
-                result.alternatives[0].transcript
-                for result in response.results
-                if result.alternatives
-            ).strip()
+def _transcribe_vosk_sync(pcm_data: bytes, language: str) -> str:
+    """
+    Transcribe raw PCM audio using Vosk KaldiRecognizer.
+    Runs synchronously — call via run_in_executor.
+    """
+    # Fallback to English if model not loaded
+    model = _vosk_models.get(language) or _vosk_models.get("English")
+    if not model:
+        raise RuntimeError("No Vosk model available")
+
+    rec = KaldiRecognizer(model, SAMPLE_RATE)
+    rec.SetWords(True)
+
+    # Feed audio in 4KB chunks
+    chunk_size = 4096
+    for i in range(0, len(pcm_data), chunk_size):
+        rec.AcceptWaveform(pcm_data[i : i + chunk_size])
+
+    # Get final result
+    result = json.loads(rec.FinalResult())
+    return result.get("text", "").strip()
+
+
+async def transcribe_audio(audio_data: bytes, source_language: str) -> str:
+    """
+    Full transcription pipeline:
+    1. Convert WebM → PCM 16kHz via ffmpeg
+    2. Transcribe with Vosk KaldiRecognizer
+    """
+    loop = asyncio.get_event_loop()
+
+    # Step 1: Convert audio format (blocking I/O → thread pool)
+    pcm_data = await loop.run_in_executor(None, convert_webm_to_pcm, audio_data)
+
+    if not pcm_data:
         return ""
 
-    try:
-        loop = asyncio.get_event_loop()
-        transcript = await loop.run_in_executor(None, _stt_sync)
-        logger.info(f"STT [{language_code}]: {repr(transcript[:80])}")
-        return transcript
-    except Exception as e:
-        logger.warning(f"Google STT unavailable ({e}), falling back to Gemini…")
-        return await _transcribe_gemini_fallback(audio_data, source_language)
+    # Step 2: Vosk transcription (CPU-bound → thread pool)
+    transcript = await loop.run_in_executor(
+        None, _transcribe_vosk_sync, pcm_data, source_language
+    )
 
-
-async def _transcribe_gemini_fallback(
-    audio_data: bytes,
-    source_language: str,
-    mime_type: str = "audio/webm",
-) -> str:
-    """
-    Fallback transcription via Gemini when Google STT API is not enabled.
-    Removed once STT API is activated on the GCP project.
-    """
-    import base64
-    try:
-        model = genai.GenerativeModel(GEMINI_MODEL)
-        audio_b64 = base64.b64encode(audio_data).decode()
-        prompt = (
-            f"Transcribe the speech in this audio. "
-            f"The speaker is speaking in {source_language}. "
-            f"Write the transcription exactly as spoken in {source_language}. "
-            f"If only silence or noise, return: [silence] "
-            f"Return ONLY the transcribed text."
-        )
-        response = await model.generate_content_async(
-            [{"mime_type": mime_type, "data": audio_b64}, prompt]
-        )
-        text = response.text.strip()
-        if text.lower() in {"[silence]", "[no speech]", "[inaudible]", ""}:
-            return ""
-        logger.info(f"Gemini fallback STT [{source_language}]: {repr(text[:80])}")
-        return text
-    except Exception as e:
-        logger.error(f"Gemini fallback STT error: {e}")
-        return ""
+    logger.info(f"Vosk [{source_language}]: {repr(transcript[:80])}")
+    return transcript
 
 
 # ─── Gemini: Translation only ─────────────────────────────────────────────────
@@ -184,12 +194,12 @@ async def translate_with_gemini(
     source_language: str,
     target_language: str,
 ) -> str:
-    """
-    Translate transcript text using Gemini (text-only, no audio).
-    Fast and focused — Gemini is used only for translation here.
-    """
+    """Translate transcript text using Gemini (text-only, fast)."""
     if not transcript.strip():
         return ""
+    # No translation needed if same language
+    if source_language.lower() == target_language.lower():
+        return transcript
     try:
         model = genai.GenerativeModel(GEMINI_MODEL)
         prompt = (
@@ -212,7 +222,6 @@ async def ui_ws(websocket: WebSocket) -> None:
     await websocket.accept()
     ui_connections.setdefault(session_id, set()).add(websocket)
     logger.info(f"UI connected — session={session_id}")
-
     try:
         while True:
             raw = await websocket.receive_text()
@@ -228,8 +237,6 @@ async def ui_ws(websocket: WebSocket) -> None:
 @app.websocket("/ws/device")
 async def device_ws(websocket: WebSocket) -> None:
     """
-    Receives audio chunks from device/browser.
-
     First text message (JSON config):
     {
       "sessionId": "...",
@@ -237,21 +244,20 @@ async def device_ws(websocket: WebSocket) -> None:
       "targetLanguage": "English",
       "mimeType": "audio/webm"
     }
-    Subsequent binary messages: WebM audio chunks.
+    Subsequent binary messages: WebM/Opus audio chunks.
     Text { "type": "stop" } to end session.
     """
     await websocket.accept()
 
     init_raw = await websocket.receive_text()
     config = json.loads(init_raw)
-    session_id    = config.get("sessionId", str(uuid.uuid4()))
+    session_id      = config.get("sessionId", str(uuid.uuid4()))
     source_language = config.get("sourceLanguage", "English")
     target_language = config.get("targetLanguage", "English")
 
     logger.info(
         f"Device connected — session={session_id}, "
-        f"source={source_language} ({get_language_code(source_language)}), "
-        f"target={target_language}"
+        f"source={source_language}, target={target_language}"
     )
 
     full_transcript: list[str] = []
@@ -263,18 +269,11 @@ async def device_ws(websocket: WebSocket) -> None:
     )
 
     async def handle_chunk(audio_chunk: bytes) -> None:
-        """
-        Per-chunk pipeline:
-        1. Google STT → transcript (explicit language code, accurate)
-        2. Push transcript to UI immediately
-        3. Gemini translation (text-only, fast)
-        4. Push translation to UI
-        """
         ts = time.time()
-        logger.info(f"Chunk received — {len(audio_chunk)} bytes, session={session_id}")
+        logger.info(f"Chunk — {len(audio_chunk)} bytes, session={session_id}")
 
-        # Step 1: Google STT transcription (language-accurate)
-        transcript = await transcribe_with_google_stt(audio_chunk, source_language)
+        # Step 1: Vosk transcription (offline, explicit language)
+        transcript = await transcribe_audio(audio_chunk, source_language)
 
         if not transcript:
             return
@@ -291,7 +290,7 @@ async def device_ws(websocket: WebSocket) -> None:
             "timestamp": ts,
         })
 
-        # Step 3: Gemini translation (text-only — fast)
+        # Step 3: Gemini translation (text-only, fast)
         translation = await translate_with_gemini(
             transcript, source_language, target_language
         )
@@ -320,18 +319,16 @@ async def device_ws(websocket: WebSocket) -> None:
 
             elif "text" in msg:
                 if json.loads(msg["text"]).get("type") == "stop":
-                    logger.info(f"Stop signal — session={session_id}")
+                    logger.info(f"Stop — session={session_id}")
                     break
 
     except WebSocketDisconnect:
         logger.info(f"Device disconnected — session={session_id}")
 
     finally:
-        # Wait for in-flight tasks
         if pending_tasks:
             await asyncio.gather(*pending_tasks, return_exceptions=True)
 
-        # Persist to S3 (best-effort)
         try:
             from storage_service import save_session_to_s3
             if full_transcript:
@@ -355,7 +352,13 @@ async def device_ws(websocket: WebSocket) -> None:
 
 @app.get("/health")
 async def health() -> dict:
-    return {"status": "ok", "service": "clearscript-backend", "version": "1.2.0"}
+    loaded = list(_vosk_models.keys())
+    return {
+        "status": "ok",
+        "service": "clearscript-backend",
+        "version": "1.3.0",
+        "vosk_models_loaded": loaded,
+    }
 
 
 # ─── Entry point ──────────────────────────────────────────────────────────────
