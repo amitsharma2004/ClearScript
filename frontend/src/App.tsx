@@ -39,7 +39,8 @@ export default function App() {
   const [targetLanguage, setTargetLanguage] = useState("English");
   const [transcriptLines, setTranscriptLines] = useState<TextLine[]>([]);
   const [translationLines, setTranslationLines] = useState<TextLine[]>([]);
-  const [partialText, setPartialText] = useState<string>("");  // interim Vosk result
+  const [partialText, setPartialText] = useState<string>("");         // live Vosk partial
+  const [partialTranslation, setPartialTranslation] = useState<string>(""); // live Gemini partial
   const [status, setStatus] = useState<"idle" | "recording" | "processing" | "completed">("idle");
   const [error, setError] = useState<string | null>(null);
 
@@ -66,8 +67,10 @@ export default function App() {
         }
         break;
 
+      // Pipeline 3 — final translation: append line, clear partial
       case "translation":
         if (event.text) {
+          setPartialTranslation("");
           setTranslationLines((prev) => [
             ...prev,
             {
@@ -75,6 +78,13 @@ export default function App() {
               timestamp: event.timestamp ?? Date.now(),
             },
           ]);
+        }
+        break;
+
+      // Pipeline 3 — live partial translation: update right panel in real-time
+      case "partial_translation":
+        if (event.text) {
+          setPartialTranslation(event.text);
         }
         break;
 
@@ -104,6 +114,8 @@ export default function App() {
   const handleStart = () => {
     setTranscriptLines([]);
     setTranslationLines([]);
+    setPartialText("");
+    setPartialTranslation("");
     setError(null);
     setStatus("processing");
     session.start();
@@ -258,6 +270,7 @@ export default function App() {
           lines={translationLines}
           title={`Translation → ${targetLanguage}`}
           accent="#10b981"
+          partialText={partialTranslation}
         />
       </main>
 

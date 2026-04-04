@@ -6,7 +6,7 @@
 import { useCallback, useEffect, useRef } from "react";
 
 export interface TranscriptEvent {
-  type: "transcript" | "translation" | "status" | "error" | "pong";
+  type: "transcript" | "translation" | "partial_translation" | "status" | "error" | "pong";
   text?: string;
   detectedLanguage?: string;
   targetLanguage?: string;

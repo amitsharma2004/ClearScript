@@ -1,17 +1,17 @@
 """
-ClearScript Backend v1.5.0
+ClearScript Backend v1.6.0
 
-Pipeline:
-  Raw Int16 PCM (16kHz, from AudioWorklet) → Vosk streaming recognizer
-    → interim partial transcript (shown immediately)
-    → final transcript → Gemini translation (async, non-blocking)
-    → WebSocket → React UI
+Three fully decoupled pipelines (zero coupling):
 
-Improvements over v1.3:
-- No ffmpeg conversion (raw PCM straight to Vosk)
-- Persistent per-session Vosk recognizer → true streaming, no chunk gaps
-- Interim (partial) results pushed to UI in real-time
-- Gemini translation runs as a background task, never blocks transcript display
+  Pipeline 1 — Audio capture:
+    AudioWorklet (browser) → WebSocket binary → asyncio.Queue (never blocks)
+
+  Pipeline 2 — Transcription (< 500ms):
+    Queue → Vosk in thread pool → partial/final transcript → broadcast immediately
+
+  Pipeline 3 — Translation (< 1500ms):
+    On EVERY new partial/final text → asyncio.create_task(gemini_translate)
+    Never waits for transcription. Emits partial_translation / translation events.
 """
 
 import asyncio
@@ -74,7 +74,7 @@ def _load_vosk_models() -> None:
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.5.0")
+app = FastAPI(title="ClearScript Backend", version="1.6.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -114,21 +114,29 @@ async def translate_and_broadcast(
     source_language: str,
     target_language: str,
     session_id: str,
-    t_start: float | None = None,  # wall-clock time when translation was triggered
+    is_final: bool = True,
+    t_start: float | None = None,
 ) -> None:
     """
     Translate transcript via Gemini and push to UI.
-    Runs as a background asyncio task — never blocks transcript display.
+
+    Pipeline 3 — fully decoupled from transcription pipeline.
+    Fires as asyncio.create_task() so it NEVER blocks transcript display.
+    - is_final=False → emits {type: "partial_translation"} for live right-panel updates
+    - is_final=True  → emits {type: "translation"} (appended as final line)
     """
     if not transcript.strip():
         return
+
+    event_type = "translation" if is_final else "partial_translation"
+
     if source_language.lower() == target_language.lower():
-        # Same language — just echo the transcript as translation
+        # Same language — echo directly with no Gemini call
         await broadcast_to_ui(session_id, {
-            "type": "translation",
+            "type": event_type,
             "text": transcript,
             "targetLanguage": target_language,
-            "isFinal": True,
+            "isFinal": is_final,
             "sessionId": session_id,
             "timestamp": time.time(),
         })
@@ -145,12 +153,16 @@ async def translate_and_broadcast(
         if translation:
             if t_start is not None:
                 gemini_ms = (time.time() - t_start) * 1000
-                logger.info(f"[LATENCY] Translation: transcript→translation={gemini_ms:.0f}ms")
+                label = "final" if is_final else "partial"
+                logger.info(
+                    f"[LATENCY] Translation ({label}): "
+                    f"transcript→translation={gemini_ms:.0f}ms"
+                )
             await broadcast_to_ui(session_id, {
-                "type": "translation",
+                "type": event_type,
                 "text": translation,
                 "targetLanguage": target_language,
-                "isFinal": True,
+                "isFinal": is_final,
                 "sessionId": session_id,
                 "timestamp": time.time(),
             })
@@ -219,7 +231,11 @@ async def device_ws(websocket: WebSocket) -> None:
 
     full_transcript: list[str] = []
     full_translation: list[str] = []
-    last_partial    = ""
+    last_partial             = ""
+    last_translated_partial  = ""          # last partial text sent to Gemini
+    last_translation_time    = 0.0         # wall-clock of last Gemini partial call
+    PARTIAL_TRANSLATION_DEBOUNCE = 0.4     # seconds — min gap between partial Gemini calls
+    PARTIAL_MIN_CHARS            = 5       # skip very short partials
     translation_tasks: set[asyncio.Task] = set()
 
     await broadcast_to_ui(
@@ -267,8 +283,11 @@ async def device_ws(websocket: WebSocket) -> None:
             await audio_queue.put(_STOP)
 
     async def _process_loop() -> None:
-        """Drains queue, runs Vosk in thread pool, broadcasts results."""
-        nonlocal last_partial
+        """
+        Pipeline 2 (Transcription) + fires Pipeline 3 (Translation) as tasks.
+        Zero coupling: transcript is broadcast BEFORE translation is even requested.
+        """
+        nonlocal last_partial, last_translated_partial, last_translation_time
         while True:
             item = await audio_queue.get()
 
@@ -277,7 +296,6 @@ async def device_ws(websocket: WebSocket) -> None:
                 final_text = json.loads(rec.FinalResult()).get("text", "").strip()
                 if final_text:
                     full_transcript.append(final_text)
-                    t_broadcast = time.perf_counter()
                     await broadcast_to_ui(session_id, {
                         "type": "transcript",
                         "text": final_text,
@@ -286,29 +304,30 @@ async def device_ws(websocket: WebSocket) -> None:
                         "sessionId": session_id,
                         "timestamp": time.time(),
                     })
+                    # Pipeline 3: final translation
                     task = asyncio.create_task(
                         translate_and_broadcast(
                             final_text, source_language, target_language, session_id,
-                            time.time(),
+                            is_final=True, t_start=time.time(),
                         )
                     )
                     translation_tasks.add(task)
                     task.add_done_callback(translation_tasks.discard)
                 break
 
-            # Unpack chunk with its receive timestamp
+            # Unpack chunk with its receive timestamp (stamped in _receive_loop)
             t_received, chunk = item
 
-            # CPU-bound Vosk work → thread pool, event loop stays free
+            # CPU-bound Vosk work runs in thread pool — event loop stays free
             t_vosk_start = time.perf_counter()
             is_final, text = await loop.run_in_executor(None, _vosk_accept, chunk)
             t_vosk_done = time.perf_counter()
 
             if is_final and text:
+                # ── Pipeline 2: broadcast final transcript immediately ────────
                 last_partial = ""
                 full_transcript.append(text)
-                t_broadcast = time.perf_counter()
-                latency_ms = (t_broadcast - t_received) * 1000
+                latency_ms = (time.perf_counter() - t_received) * 1000
                 vosk_ms    = (t_vosk_done - t_vosk_start) * 1000
                 logger.info(
                     f"[LATENCY] Final [{source_language}]: vosk={vosk_ms:.0f}ms "
@@ -322,22 +341,25 @@ async def device_ws(websocket: WebSocket) -> None:
                     "sessionId": session_id,
                     "timestamp": time.time(),
                 })
-                # Fire translation as background task — never delays transcript
-                t_translation_start = time.time()
+                # ── Pipeline 3: fire final translation — completely decoupled ─
+                last_translated_partial = text
+                last_translation_time   = time.time()
                 task = asyncio.create_task(
                     translate_and_broadcast(
                         text, source_language, target_language, session_id,
-                        t_translation_start,
+                        is_final=True, t_start=time.time(),
                     )
                 )
                 translation_tasks.add(task)
                 task.add_done_callback(translation_tasks.discard)
 
             elif not is_final and text and text != last_partial:
+                # ── Pipeline 2: broadcast partial transcript immediately ──────
                 last_partial = text
                 latency_ms = (time.perf_counter() - t_received) * 1000
                 logger.debug(
-                    f"[LATENCY] Partial [{source_language}]: chunk→broadcast={latency_ms:.0f}ms"
+                    f"[LATENCY] Partial [{source_language}]: "
+                    f"chunk→broadcast={latency_ms:.0f}ms"
                 )
                 await broadcast_to_ui(session_id, {
                     "type": "transcript",
@@ -347,6 +369,25 @@ async def device_ws(websocket: WebSocket) -> None:
                     "sessionId": session_id,
                     "timestamp": time.time(),
                 })
+                # ── Pipeline 3: fire partial translation if debounce allows ──
+                # Only translate if: text is long enough, text changed, and
+                # enough time has passed since last Gemini call (rate-limit guard)
+                now = time.time()
+                if (
+                    len(text) >= PARTIAL_MIN_CHARS
+                    and text != last_translated_partial
+                    and (now - last_translation_time) >= PARTIAL_TRANSLATION_DEBOUNCE
+                ):
+                    last_translated_partial = text
+                    last_translation_time   = now
+                    task = asyncio.create_task(
+                        translate_and_broadcast(
+                            text, source_language, target_language, session_id,
+                            is_final=False, t_start=now,
+                        )
+                    )
+                    translation_tasks.add(task)
+                    task.add_done_callback(translation_tasks.discard)
 
     try:
         # Run both loops concurrently — receive never waits for Vosk
@@ -387,7 +428,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "service": "clearscript-backend",
-        "version": "1.5.0",
+        "version": "1.6.0",
         "vosk_models_loaded": list(_vosk_models.keys()),
     }
 
