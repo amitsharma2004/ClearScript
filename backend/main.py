@@ -1,5 +1,5 @@
 """
-ClearScript Backend v1.6.0
+ClearScript Backend v1.7.0
 
 Three fully decoupled pipelines (zero coupling):
 
@@ -10,7 +10,8 @@ Three fully decoupled pipelines (zero coupling):
     Queue → Vosk in thread pool → partial/final transcript → broadcast immediately
 
   Pipeline 3 — Translation (< 1500ms):
-    On EVERY new partial/final text → asyncio.create_task(gemini_translate)
+    On EVERY new partial/final text → asyncio.create_task(mymemory_translate)
+    Uses MyMemory free REST API — no API key, no quota limits.
     Never waits for transcription. Emits partial_translation / translation events.
 """
 
@@ -21,11 +22,12 @@ import os
 import time
 import uuid
 from typing import Dict, Set
+from urllib.parse import quote
 
+import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-import google.generativeai as genai
 from vosk import Model, KaldiRecognizer, SetLogLevel
 
 load_dotenv()
@@ -45,9 +47,28 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# ─── Gemini (translation only) ────────────────────────────────────────────────
-genai.configure(api_key=os.getenv("GEMINI_API_KEY", ""))
-GEMINI_MODEL = "gemini-2.0-flash-lite"  # 30 RPM / 1500 RPD free tier — no rate-limit delays
+# ─── MyMemory translation (free, no API key required) ─────────────────────────
+MYMEMORY_URL = "https://api.mymemory.translated.net/get"
+
+# Map display language names → BCP-47 codes for MyMemory langpair
+LANG_CODE: Dict[str, str] = {
+    "Hindi":      "hi",
+    "English":    "en",
+    "Spanish":    "es",
+    "French":     "fr",
+    "German":     "de",
+    "Arabic":     "ar",
+    "Tamil":      "ta",
+    "Telugu":     "te",
+    "Bengali":    "bn",
+    "Urdu":       "ur",
+    "Portuguese": "pt",
+    "Russian":    "ru",
+    "Japanese":   "ja",
+    "Chinese":    "zh",
+    "Korean":     "ko",
+    "Italian":    "it",
+}
 
 # ─── Vosk models ──────────────────────────────────────────────────────────────
 BASE_DIR       = os.path.dirname(__file__)
@@ -74,7 +95,7 @@ def _load_vosk_models() -> None:
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.6.0")
+app = FastAPI(title="ClearScript Backend", version="1.7.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -107,7 +128,7 @@ async def broadcast_to_ui(session_id: str, message: dict) -> None:
         ui_connections[session_id] -= dead
 
 
-# ─── Gemini: Translation (async background task) ──────────────────────────────
+# ─── MyMemory: Translation (async background task) ────────────────────────────
 
 async def translate_and_broadcast(
     transcript: str,
@@ -118,12 +139,12 @@ async def translate_and_broadcast(
     t_start: float | None = None,
 ) -> None:
     """
-    Translate transcript via Gemini and push to UI.
+    Translate via MyMemory free REST API and push result to UI.
 
     Pipeline 3 — fully decoupled from transcription pipeline.
-    Fires as asyncio.create_task() so it NEVER blocks transcript display.
-    - is_final=False → emits {type: "partial_translation"} for live right-panel updates
-    - is_final=True  → emits {type: "translation"} (appended as final line)
+    Fires as asyncio.create_task() — NEVER blocks transcript display.
+    - is_final=False → emits {type: "partial_translation"} (live right-panel)
+    - is_final=True  → emits {type: "translation"}  (final appended line)
     """
     if not transcript.strip():
         return
@@ -131,7 +152,7 @@ async def translate_and_broadcast(
     event_type = "translation" if is_final else "partial_translation"
 
     if source_language.lower() == target_language.lower():
-        # Same language — echo directly with no Gemini call
+        # Same language — echo directly, skip HTTP call
         await broadcast_to_ui(session_id, {
             "type": event_type,
             "text": transcript,
@@ -141,22 +162,30 @@ async def translate_and_broadcast(
             "timestamp": time.time(),
         })
         return
+
+    src_code = LANG_CODE.get(source_language, "en")
+    tgt_code = LANG_CODE.get(target_language, "hi")
+    langpair = f"{src_code}|{tgt_code}"
+
     try:
-        model = genai.GenerativeModel(GEMINI_MODEL)
-        prompt = (
-            f"Translate this {source_language} text into {target_language}. "
-            f"Return ONLY the translated text — no labels, no explanations:\n\n"
-            f"{transcript}"
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            resp = await client.get(
+                MYMEMORY_URL,
+                params={"q": transcript, "langpair": langpair},
+            )
+            data = resp.json()
+
+        translation = (
+            data.get("responseData", {}).get("translatedText", "").strip()
         )
-        response = await model.generate_content_async(prompt)
-        translation = response.text.strip()
-        if translation:
+        # MyMemory returns error strings like "PLEASE SELECT TWO DISTINCT LANGUAGES"
+        if translation and not translation.upper().startswith("PLEASE"):
             if t_start is not None:
-                gemini_ms = (time.time() - t_start) * 1000
-                label = "final" if is_final else "partial"
+                lat_ms = (time.time() - t_start) * 1000
+                label  = "final" if is_final else "partial"
                 logger.info(
                     f"[LATENCY] Translation ({label}): "
-                    f"transcript→translation={gemini_ms:.0f}ms"
+                    f"transcript→translation={lat_ms:.0f}ms"
                 )
             await broadcast_to_ui(session_id, {
                 "type": event_type,
@@ -166,12 +195,11 @@ async def translate_and_broadcast(
                 "sessionId": session_id,
                 "timestamp": time.time(),
             })
-    except Exception as e:
-        # Fail fast — never sleep inside a translation task (would back-pressure the UI)
-        if "429" in str(e):
-            logger.warning(f"Gemini rate-limit hit — skipping this translation chunk")
         else:
-            logger.error(f"Gemini translation error: {e}")
+            logger.warning(f"MyMemory returned no translation: {data.get('responseStatus')}")
+
+    except Exception as e:
+        logger.error(f"MyMemory translation error: {e}")
 
 
 # ─── WebSocket: UI listener ───────────────────────────────────────────────────
@@ -432,7 +460,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "service": "clearscript-backend",
-        "version": "1.6.0",
+        "version": "1.7.0",
         "vosk_models_loaded": list(_vosk_models.keys()),
     }
 
