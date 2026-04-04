@@ -16,7 +16,7 @@
  */
 
 const CHUNK_SAMPLES   = 4096;   // ~256 ms at 16 kHz
-const NOISE_GATE_RMS  = 0.1;    // -20 dBFS — ignore background silence
+const NOISE_GATE_RMS  = 0.01;   // -40 dBFS — filter true silence, pass all speech
 const MU              = 255;    // µ-law compression constant (G.711)
 const MULAW_BIAS      = 33;
 const MULAW_CLIP      = 32635;
@@ -50,7 +50,9 @@ function floatToMulaw(f32) {
 class AudioProcessor extends AudioWorkletProcessor {
   constructor() {
     super();
-    this._buffer = new Float32Array(0);
+    this._buffer  = new Float32Array(0);
+    this._sent    = 0;   // chunks transmitted
+    this._dropped = 0;   // chunks dropped by noise gate
   }
 
   process(inputs) {
@@ -73,7 +75,14 @@ class AudioProcessor extends AudioWorkletProcessor {
       let sumSq = 0;
       for (let i = 0; i < CHUNK_SAMPLES; i++) sumSq += chunk[i] * chunk[i];
       const rms = Math.sqrt(sumSq / CHUNK_SAMPLES);
-      if (rms < NOISE_GATE_RMS) continue; // silence — don't transmit
+      if (rms < NOISE_GATE_RMS) {
+        this._dropped++;
+        // Log every 20 dropped chunks so the console shows gate activity
+        if (this._dropped % 20 === 0) {
+          this.port.postMessage({ type: "gate_stats", sent: this._sent, dropped: this._dropped, rms });
+        }
+        continue;
+      }
 
       // ── Stage 2: µ-law encode Float32 → Uint8 ─────────────────────────────
       const mulaw = new Uint8Array(CHUNK_SAMPLES);
@@ -81,6 +90,7 @@ class AudioProcessor extends AudioWorkletProcessor {
         mulaw[i] = floatToMulaw(chunk[i]);
       }
 
+      this._sent++;
       // Zero-copy transfer to main thread
       this.port.postMessage(mulaw.buffer, [mulaw.buffer]);
     }

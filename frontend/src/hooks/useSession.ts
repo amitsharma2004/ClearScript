@@ -70,14 +70,20 @@ export function useSession(config: SessionConfig) {
         source.connect(worklet);
         worklet.connect(ctx.destination); // Required to keep worklet alive
 
-        // 6. Forward PCM chunks to backend via WebSocket
-        worklet.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+        // 6. Forward µ-law chunks (or gate stats) to backend via WebSocket
+        worklet.port.onmessage = (e: MessageEvent<ArrayBuffer | { type: string; sent: number; dropped: number; rms: number }>) => {
+          // gate_stats are diagnostic objects, not audio — log and skip
+          if (!(e.data instanceof ArrayBuffer)) {
+            const s = e.data as { type: string; sent: number; dropped: number; rms: number };
+            console.log(`[Noise gate] sent=${s.sent} dropped=${s.dropped} rms=${s.rms?.toFixed(4)}`);
+            return;
+          }
           if (ws.readyState === WebSocket.OPEN) {
             ws.send(e.data);
           }
         };
 
-        console.log("[AudioWorklet] streaming PCM at 16kHz");
+        console.log("[AudioWorklet] streaming µ-law at 16kHz");
       };
 
       setIsRecording(true);
