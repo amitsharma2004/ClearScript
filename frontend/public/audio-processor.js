@@ -1,14 +1,51 @@
 /**
- * AudioWorkletProcessor — ClearScript
+ * AudioWorkletProcessor — ClearScript v1.8.0
  *
- * Runs in the audio rendering thread. Buffers raw Float32 PCM samples
- * and emits Int16 PCM chunks to the main thread every CHUNK_SAMPLES frames.
+ * Runs in the audio rendering thread (zero-gap, no GC pauses).
+ * Two signal-processing stages before transmission:
  *
- * Target: 16kHz mono (AudioContext must be created with sampleRate: 16000)
- * Chunk size: 16000 samples = 1 second of audio
+ *  1. Noise gate — skips chunks whose RMS is below -20 dBFS (linear 0.1).
+ *     Only sounds louder than ~20 dB relative to full scale are sent.
+ *
+ *  2. µ-law (G.711) encoding — compresses Float32 → Uint8 (8-bit per sample).
+ *     Halves WebSocket payload vs raw Int16. Backend decodes back to PCM16
+ *     before handing to Vosk.
+ *
+ * Target: 16 kHz mono (AudioContext must be created with sampleRate: 16000)
+ * Chunk:  4096 samples ≈ 256 ms
  */
 
-const CHUNK_SAMPLES = 4096; // ~256ms at 16kHz — fast partial results, no gaps
+const CHUNK_SAMPLES   = 4096;   // ~256 ms at 16 kHz
+const NOISE_GATE_RMS  = 0.1;    // -20 dBFS — ignore background silence
+const MU              = 255;    // µ-law compression constant (G.711)
+const MULAW_BIAS      = 33;
+const MULAW_CLIP      = 32635;
+
+/**
+ * Encode a single Float32 sample [-1, 1] to a µ-law byte (G.711 ITU-T).
+ */
+function floatToMulaw(f32) {
+  // Clamp and scale to 16-bit signed integer range
+  let s = Math.round(f32 * 32768);
+  s = s < -32768 ? -32768 : s > 32767 ? 32767 : s;
+
+  const sign = s < 0 ? 0x80 : 0x00;
+  if (s < 0) s = -s;
+  if (s > MULAW_CLIP) s = MULAW_CLIP;
+  s += MULAW_BIAS;
+
+  // Find exponent (position of highest set bit in bits 14..7)
+  let exp = 7;
+  let mask = 0x4000;
+  while (exp > 0 && !(s & mask)) {
+    exp--;
+    mask >>= 1;
+  }
+  const mantissa = (s >> (exp + 1)) & 0x0f;
+
+  // Complement (µ-law uses inverted bits)
+  return (~(sign | (exp << 4) | mantissa)) & 0xff;
+}
 
 class AudioProcessor extends AudioWorkletProcessor {
   constructor() {
@@ -20,7 +57,7 @@ class AudioProcessor extends AudioWorkletProcessor {
     const channel = inputs[0]?.[0];
     if (!channel || channel.length === 0) return true;
 
-    // Append incoming samples to internal buffer
+    // Append incoming samples to internal ring buffer
     const merged = new Float32Array(this._buffer.length + channel.length);
     merged.set(this._buffer);
     merged.set(channel, this._buffer.length);
@@ -28,17 +65,24 @@ class AudioProcessor extends AudioWorkletProcessor {
 
     // Emit complete chunks
     while (this._buffer.length >= CHUNK_SAMPLES) {
-      const float32Chunk = this._buffer.slice(0, CHUNK_SAMPLES);
+      const chunk = this._buffer.slice(0, CHUNK_SAMPLES);
       this._buffer = this._buffer.slice(CHUNK_SAMPLES);
 
-      // Convert Float32 [-1, 1] → Int16 [-32768, 32767]
-      const int16 = new Int16Array(CHUNK_SAMPLES);
+      // ── Stage 1: Noise gate ────────────────────────────────────────────────
+      // Compute RMS of the chunk; skip if below -20 dBFS threshold
+      let sumSq = 0;
+      for (let i = 0; i < CHUNK_SAMPLES; i++) sumSq += chunk[i] * chunk[i];
+      const rms = Math.sqrt(sumSq / CHUNK_SAMPLES);
+      if (rms < NOISE_GATE_RMS) continue; // silence — don't transmit
+
+      // ── Stage 2: µ-law encode Float32 → Uint8 ─────────────────────────────
+      const mulaw = new Uint8Array(CHUNK_SAMPLES);
       for (let i = 0; i < CHUNK_SAMPLES; i++) {
-        int16[i] = Math.max(-32768, Math.min(32767, Math.round(float32Chunk[i] * 32767)));
+        mulaw[i] = floatToMulaw(chunk[i]);
       }
 
-      // Transfer buffer to main thread (zero-copy)
-      this.port.postMessage(int16.buffer, [int16.buffer]);
+      // Zero-copy transfer to main thread
+      this.port.postMessage(mulaw.buffer, [mulaw.buffer]);
     }
 
     return true; // Keep processor alive

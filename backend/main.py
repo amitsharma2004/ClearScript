@@ -1,10 +1,14 @@
 """
-ClearScript Backend v1.7.0
+ClearScript Backend v1.8.0
 
 Three fully decoupled pipelines (zero coupling):
 
   Pipeline 1 — Audio capture:
-    AudioWorklet (browser) → WebSocket binary → asyncio.Queue (never blocks)
+    AudioWorklet (browser):
+      - Noise gate: RMS < -20 dBFS chunks are dropped (silence skipped)
+      - µ-law (G.711) encode: Float32 → Uint8 (halves WebSocket payload)
+    WebSocket binary → asyncio.Queue (never blocks receive loop)
+    Backend: µ-law decode Uint8 → Int16 PCM before Vosk
 
   Pipeline 2 — Transcription (< 500ms):
     Queue → Vosk in thread pool → partial/final transcript → broadcast immediately
@@ -19,10 +23,10 @@ import asyncio
 import json
 import logging
 import os
+import struct
 import time
 import uuid
 from typing import Dict, Set
-from urllib.parse import quote
 
 import httpx
 from dotenv import load_dotenv
@@ -46,6 +50,32 @@ logging.basicConfig(
     ],
 )
 logger = logging.getLogger(__name__)
+
+# ─── µ-law (G.711) decode — Uint8 → Int16 PCM ────────────────────────────────
+
+_MULAW_TABLE: list[int] = []
+
+def _build_mulaw_table() -> None:
+    """Pre-compute the 256-entry µ-law → linear PCM lookup table (G.711)."""
+    for i in range(256):
+        b = (~i) & 0xFF
+        sign = -1 if (b & 0x80) else 1
+        exp  = (b >> 4) & 0x07
+        mant = b & 0x0F
+        x    = ((0x21 | (mant << 1)) << exp) - 33
+        _MULAW_TABLE.append(sign * x)
+
+_build_mulaw_table()
+
+
+def mulaw_to_pcm16(data: bytes) -> bytes:
+    """
+    Decode µ-law encoded bytes (Uint8) → raw Int16 PCM bytes.
+    Each input byte produces one 16-bit signed LE sample.
+    """
+    samples = [_MULAW_TABLE[b] for b in data]
+    return struct.pack(f"<{len(samples)}h", *samples)
+
 
 # ─── MyMemory translation (free, no API key required) ─────────────────────────
 MYMEMORY_URL = "https://api.mymemory.translated.net/get"
@@ -95,7 +125,7 @@ def _load_vosk_models() -> None:
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.7.0")
+app = FastAPI(title="ClearScript Backend", version="1.8.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -301,7 +331,9 @@ async def device_ws(websocket: WebSocket) -> None:
                     await audio_queue.put(_STOP)
                     break
                 if "bytes" in msg and msg["bytes"]:
-                    await audio_queue.put((time.perf_counter(), msg["bytes"]))
+                    # Decode µ-law Uint8 → Int16 PCM before queuing for Vosk
+                    pcm16 = mulaw_to_pcm16(msg["bytes"])
+                    await audio_queue.put((time.perf_counter(), pcm16))
                 elif "text" in msg and msg["text"]:
                     try:
                         if json.loads(msg["text"]).get("type") == "stop":
@@ -460,7 +492,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "service": "clearscript-backend",
-        "version": "1.7.0",
+        "version": "1.8.0",
         "vosk_models_loaded": list(_vosk_models.keys()),
     }
 
