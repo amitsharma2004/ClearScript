@@ -1,7 +1,12 @@
 /**
- * useSession — manages audio capture and streaming to the backend device WebSocket.
- * Captures browser mic via MediaRecorder in 2-second intervals and sends each
- * completed chunk as a binary WebSocket message.
+ * useSession — AudioWorklet-based continuous audio streaming.
+ *
+ * Replaces the old cyclic MediaRecorder approach.
+ * Uses AudioWorklet to stream raw Int16 PCM at 16kHz with zero gaps.
+ *
+ * Flow:
+ * getUserMedia → AudioContext(16kHz) → AudioWorkletNode → Int16 PCM chunks
+ *   → WebSocket binary → backend Vosk (streaming) → transcript + translation
  */
 
 import { useCallback, useRef, useState } from "react";
@@ -15,54 +20,16 @@ interface SessionConfig {
 
 export function useSession(config: SessionConfig) {
   const [isRecording, setIsRecording] = useState(false);
-  const deviceWsRef = useRef<WebSocket | null>(null);
-  const streamRef = useRef<MediaStream | null>(null);
-  const recorderIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const activeRecorderRef = useRef<MediaRecorder | null>(null);
-
-  /** Start a fresh 2-second MediaRecorder cycle and send the blob when done. */
-  const startCycle = useCallback(
-    (stream: MediaStream, ws: WebSocket) => {
-      const chunks: BlobPart[] = [];
-
-      // Prefer webm/opus; fall back gracefully
-      const mimeType = MediaRecorder.isTypeSupported("audio/webm;codecs=opus")
-        ? "audio/webm;codecs=opus"
-        : MediaRecorder.isTypeSupported("audio/webm")
-        ? "audio/webm"
-        : "";
-
-      const recorder = new MediaRecorder(stream, mimeType ? { mimeType } : {});
-      activeRecorderRef.current = recorder;
-
-      recorder.ondataavailable = (e) => {
-        if (e.data.size > 0) chunks.push(e.data);
-      };
-
-      recorder.onstop = () => {
-        if (ws.readyState === WebSocket.OPEN && chunks.length > 0) {
-          const blob = new Blob(chunks, { type: mimeType || "audio/webm" });
-          blob.arrayBuffer().then((buf) => {
-            if (ws.readyState === WebSocket.OPEN) ws.send(buf);
-          });
-        }
-      };
-
-      recorder.start();
-
-      // Stop after 2 seconds to produce a complete, valid webm file
-      setTimeout(() => {
-        if (recorder.state === "recording") recorder.stop();
-      }, 2_000);
-    },
-    []
-  );
+  const deviceWsRef   = useRef<WebSocket | null>(null);
+  const audioCtxRef   = useRef<AudioContext | null>(null);
+  const workletRef    = useRef<AudioWorkletNode | null>(null);
+  const streamRef     = useRef<MediaStream | null>(null);
 
   const start = useCallback(async () => {
     try {
+      // 1. Request microphone with echo/noise cancellation
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
-          sampleRate: 16_000,
           channelCount: 1,
           echoCancellation: true,
           noiseSuppression: true,
@@ -71,69 +38,76 @@ export function useSession(config: SessionConfig) {
       });
       streamRef.current = stream;
 
-      const wsUrl = `${config.backendUrl}/ws/device`;
-      const ws = new WebSocket(wsUrl);
+      // 2. Open device WebSocket
+      const ws = new WebSocket(`${config.backendUrl}/ws/device`);
       deviceWsRef.current = ws;
 
-      ws.onopen = () => {
-        // Send session config as the first message (includes source language)
-        ws.send(
-          JSON.stringify({
-            sessionId: config.sessionId,
-            targetLanguage: config.targetLanguage,
-            sourceLanguage: config.sourceLanguage,
-            mimeType: "audio/webm",
-          })
-        );
-
-        // Start first recording cycle immediately, then repeat every 2s
-        startCycle(stream, ws);
-        recorderIntervalRef.current = setInterval(
-          () => startCycle(stream, ws),
-          2_000
-        );
-      };
-
+      ws.binaryType = "arraybuffer";
       ws.onerror = (e) => console.error("[Device WS] error", e);
       ws.onclose = () => console.log("[Device WS] closed");
 
+      ws.onopen = async () => {
+        // Send session config first
+        ws.send(JSON.stringify({
+          sessionId:      config.sessionId,
+          sourceLanguage: config.sourceLanguage,
+          targetLanguage: config.targetLanguage,
+          format:         "pcm_s16le_16k", // Raw PCM — no ffmpeg needed
+        }));
+
+        // 3. Create AudioContext at 16kHz (browser resamples automatically)
+        const ctx = new AudioContext({ sampleRate: 16000 });
+        audioCtxRef.current = ctx;
+
+        // 4. Load AudioWorklet processor
+        await ctx.audioWorklet.addModule("/audio-processor.js");
+
+        // 5. Wire: mic → worklet
+        const source  = ctx.createMediaStreamSource(stream);
+        const worklet = new AudioWorkletNode(ctx, "audio-processor");
+        workletRef.current = worklet;
+
+        source.connect(worklet);
+        worklet.connect(ctx.destination); // Required to keep worklet alive
+
+        // 6. Forward PCM chunks to backend via WebSocket
+        worklet.port.onmessage = (e: MessageEvent<ArrayBuffer>) => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(e.data);
+          }
+        };
+
+        console.log("[AudioWorklet] streaming PCM at 16kHz");
+      };
+
       setIsRecording(true);
     } catch (err) {
-      console.error("Microphone access denied or unavailable", err);
-      alert(
-        "Could not access microphone. Please allow microphone access and try again."
-      );
+      console.error("Microphone access denied or AudioWorklet failed", err);
+      alert("Could not access microphone. Please allow microphone access and try again.");
     }
-  }, [config, startCycle]);
+  }, [config]);
 
   const stop = useCallback(() => {
-    // Stop the recording interval
-    if (recorderIntervalRef.current) {
-      clearInterval(recorderIntervalRef.current);
-      recorderIntervalRef.current = null;
-    }
+    // Disconnect worklet
+    workletRef.current?.disconnect();
+    workletRef.current = null;
 
-    // Stop active recorder — this fires onstop which sends the last audio chunk asynchronously
-    if (
-      activeRecorderRef.current &&
-      activeRecorderRef.current.state === "recording"
-    ) {
-      activeRecorderRef.current.stop();
-    }
+    // Close AudioContext
+    audioCtxRef.current?.close();
+    audioCtxRef.current = null;
 
-    // Stop all mic tracks
+    // Stop mic tracks
     streamRef.current?.getTracks().forEach((t) => t.stop());
     streamRef.current = null;
 
-    // Delay stop signal by 2500ms to guarantee the last audio chunk's
-    // blob.arrayBuffer() resolves and is sent BEFORE the stop signal
+    // Send stop signal — small delay to flush any in-flight PCM
     const ws = deviceWsRef.current;
     setTimeout(() => {
       if (ws && ws.readyState === WebSocket.OPEN) {
         ws.send(JSON.stringify({ type: "stop" }));
-        setTimeout(() => ws.close(), 500);
+        setTimeout(() => ws.close(), 300);
       }
-    }, 2500);
+    }, 500);
 
     setIsRecording(false);
   }, []);

@@ -8,9 +8,10 @@ interface Props {
   lines: { text: string; detectedLanguage?: string; timestamp: number }[];
   title: string;
   accent: string;
+  partialText?: string; // Live interim text from Vosk
 }
 
-export const TranscriptPanel: React.FC<Props> = ({ lines, title, accent }) => {
+export const TranscriptPanel: React.FC<Props> = ({ lines, title, accent, partialText }) => {
   const bottomRef = useRef<HTMLDivElement>(null);
 
   // Auto-scroll to latest line
@@ -86,7 +87,7 @@ export const TranscriptPanel: React.FC<Props> = ({ lines, title, accent }) => {
           gap: "12px",
         }}
       >
-        {lines.length === 0 ? (
+        {lines.length === 0 && !partialText ? (
           <div
             style={{
               display: "flex",
@@ -106,29 +107,40 @@ export const TranscriptPanel: React.FC<Props> = ({ lines, title, accent }) => {
             </span>
           </div>
         ) : (
-          lines.map((line, i) => (
-            <div key={i} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
-              {line.detectedLanguage && (
-                <span
-                  style={{ fontSize: "10px", color: "#475569", textTransform: "uppercase" }}
+          <>
+            {lines.map((line, i) => (
+              <div key={i} style={{ display: "flex", flexDirection: "column", gap: "4px" }}>
+                <p
+                  style={{
+                    margin: 0,
+                    fontSize: "15px",
+                    lineHeight: "1.7",
+                    color: "#e2e8f0",
+                    borderLeft: `3px solid ${accent}66`,
+                    paddingLeft: "12px",
+                  }}
                 >
-                  {line.detectedLanguage}
-                </span>
-              )}
+                  {line.text}
+                </p>
+              </div>
+            ))}
+            {/* Live partial/interim text */}
+            {partialText && (
               <p
                 style={{
                   margin: 0,
                   fontSize: "15px",
                   lineHeight: "1.7",
-                  color: "#e2e8f0",
-                  borderLeft: `3px solid ${accent}66`,
+                  color: "#94a3b8",
+                  borderLeft: `3px dashed ${accent}44`,
                   paddingLeft: "12px",
+                  fontStyle: "italic",
                 }}
               >
-                {line.text}
+                {partialText}…
               </p>
-            </div>
-          ))
+            )}
+          </>
         )}
         <div ref={bottomRef} />
       </div>

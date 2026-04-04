@@ -39,6 +39,7 @@ export default function App() {
   const [targetLanguage, setTargetLanguage] = useState("English");
   const [transcriptLines, setTranscriptLines] = useState<TextLine[]>([]);
   const [translationLines, setTranslationLines] = useState<TextLine[]>([]);
+  const [partialText, setPartialText] = useState<string>("");  // interim Vosk result
   const [status, setStatus] = useState<"idle" | "recording" | "processing" | "completed">("idle");
   const [error, setError] = useState<string | null>(null);
 
@@ -47,14 +48,21 @@ export default function App() {
     switch (event.type) {
       case "transcript":
         if (event.text) {
-          setTranscriptLines((prev) => [
-            ...prev,
-            {
-              text: event.text!,
-              detectedLanguage: event.detectedLanguage,
-              timestamp: event.timestamp ?? Date.now(),
-            },
-          ]);
+          if (event.isFinal) {
+            // Final result: append to transcript list, clear partial
+            setPartialText("");
+            setTranscriptLines((prev) => [
+              ...prev,
+              {
+                text: event.text!,
+                detectedLanguage: event.detectedLanguage,
+                timestamp: event.timestamp ?? Date.now(),
+              },
+            ]);
+          } else {
+            // Interim: update the live partial display
+            setPartialText(event.text!);
+          }
         }
         break;
 
@@ -207,7 +215,7 @@ export default function App() {
               }}
             />
             <span style={{ fontSize: "13px", color: "#94a3b8" }}>
-              Recording — processing every 2 seconds
+              Recording — streaming live to Vosk
             </span>
           </div>
         )}
@@ -244,6 +252,7 @@ export default function App() {
           lines={transcriptLines}
           title={`Transcript (${sourceLanguage})`}
           accent="#6366f1"
+          partialText={partialText}
         />
         <TranscriptPanel
           lines={translationLines}

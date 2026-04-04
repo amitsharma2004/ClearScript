@@ -1,25 +1,27 @@
 """
-ClearScript Backend v1.3.0
-Pipeline:
-  Audio chunks (WebM/Opus) → ffmpeg (convert to PCM 16kHz) → Vosk (transcription, offline)
-                            → Gemini 3 Flash (translation only)
-                            → WebSocket → React UI
+ClearScript Backend v1.4.0
 
-Vosk: fully offline, no billing, explicit language models (hi / en-us)
-Gemini: translation only (text-to-text, fast)
+Pipeline:
+  Raw Int16 PCM (16kHz, from AudioWorklet) → Vosk streaming recognizer
+    → interim partial transcript (shown immediately)
+    → final transcript → Gemini translation (async, non-blocking)
+    → WebSocket → React UI
+
+Improvements over v1.3:
+- No ffmpeg conversion (raw PCM straight to Vosk)
+- Persistent per-session Vosk recognizer → true streaming, no chunk gaps
+- Interim (partial) results pushed to UI in real-time
+- Gemini translation runs as a background task, never blocks transcript display
 """
 
 import asyncio
-import io
 import json
 import logging
 import os
-import subprocess
 import time
 import uuid
 from typing import Dict, Set
 
-import static_ffmpeg
 from dotenv import load_dotenv
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
@@ -27,12 +29,7 @@ import google.generativeai as genai
 from vosk import Model, KaldiRecognizer, SetLogLevel
 
 load_dotenv()
-
-# Silence Vosk internal logs
-SetLogLevel(-1)
-
-# Ensure static ffmpeg binary is on PATH
-static_ffmpeg.add_paths()
+SetLogLevel(-1)  # Silence Vosk internal logs
 
 # ─── Logging ──────────────────────────────────────────────────────────────────
 logging.basicConfig(
@@ -52,36 +49,32 @@ logger = logging.getLogger(__name__)
 genai.configure(api_key=os.getenv("GEMINI_API_KEY", ""))
 GEMINI_MODEL = "gemini-3-flash-preview"
 
-# ─── Vosk model paths ─────────────────────────────────────────────────────────
-BASE_DIR = os.path.dirname(__file__)
-VOSK_MODELS_DIR = os.path.join(BASE_DIR, "models")
+# ─── Vosk models ──────────────────────────────────────────────────────────────
+BASE_DIR       = os.path.dirname(__file__)
+MODELS_DIR     = os.path.join(BASE_DIR, "models")
+SAMPLE_RATE    = 16000
 
-# Map language name → (model folder, vosk language tag)
 VOSK_MODEL_MAP: Dict[str, str] = {
     "Hindi":   "vosk-model-small-hi-0.22",
     "English": "vosk-model-small-en-us-0.15",
 }
 
-# Preloaded Vosk models — loaded once at startup
 _vosk_models: Dict[str, Model] = {}
-
-SAMPLE_RATE = 16000   # Vosk requires 16kHz PCM
 
 
 def _load_vosk_models() -> None:
-    """Load all available Vosk models into memory at startup."""
     for lang, folder in VOSK_MODEL_MAP.items():
-        path = os.path.join(VOSK_MODELS_DIR, folder)
+        path = os.path.join(MODELS_DIR, folder)
         if os.path.isdir(path):
             logger.info(f"Loading Vosk model: {lang} ← {folder}")
             _vosk_models[lang] = Model(path)
             logger.info(f"Vosk model ready: {lang}")
         else:
-            logger.warning(f"Vosk model not found: {path}")
+            logger.warning(f"Vosk model not found at: {path}")
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.3.0")
+app = FastAPI(title="ClearScript Backend", version="1.4.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -98,7 +91,7 @@ ui_connections: Dict[str, Set[WebSocket]] = {}
 async def startup_event() -> None:
     loop = asyncio.get_event_loop()
     await loop.run_in_executor(None, _load_vosk_models)
-    logger.info("All Vosk models loaded.")
+    logger.info("All Vosk models loaded — ready.")
 
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -114,92 +107,31 @@ async def broadcast_to_ui(session_id: str, message: dict) -> None:
         ui_connections[session_id] -= dead
 
 
-# ─── Audio conversion: WebM/Opus → PCM 16kHz mono s16le ─────────────────────
+# ─── Gemini: Translation (async background task) ──────────────────────────────
 
-def convert_webm_to_pcm(webm_data: bytes) -> bytes:
-    """
-    Convert WebM/Opus browser audio to raw PCM s16le at 16kHz mono.
-    Uses ffmpeg (static binary — no system install required).
-    """
-    proc = subprocess.run(
-        [
-            "ffmpeg", "-y",
-            "-i", "pipe:0",
-            "-ar", str(SAMPLE_RATE),
-            "-ac", "1",
-            "-f", "s16le",
-            "pipe:1",
-        ],
-        input=webm_data,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
-    if proc.returncode != 0:
-        raise RuntimeError(f"ffmpeg conversion failed: {proc.stderr.decode()[:200]}")
-    return proc.stdout
-
-
-# ─── Vosk: Transcription (offline, no billing) ───────────────────────────────
-
-def _transcribe_vosk_sync(pcm_data: bytes, language: str) -> str:
-    """
-    Transcribe raw PCM audio using Vosk KaldiRecognizer.
-    Runs synchronously — call via run_in_executor.
-    """
-    # Fallback to English if model not loaded
-    model = _vosk_models.get(language) or _vosk_models.get("English")
-    if not model:
-        raise RuntimeError("No Vosk model available")
-
-    rec = KaldiRecognizer(model, SAMPLE_RATE)
-    rec.SetWords(True)
-
-    # Feed audio in 4KB chunks
-    chunk_size = 4096
-    for i in range(0, len(pcm_data), chunk_size):
-        rec.AcceptWaveform(pcm_data[i : i + chunk_size])
-
-    # Get final result
-    result = json.loads(rec.FinalResult())
-    return result.get("text", "").strip()
-
-
-async def transcribe_audio(audio_data: bytes, source_language: str) -> str:
-    """
-    Full transcription pipeline:
-    1. Convert WebM → PCM 16kHz via ffmpeg
-    2. Transcribe with Vosk KaldiRecognizer
-    """
-    loop = asyncio.get_event_loop()
-
-    # Step 1: Convert audio format (blocking I/O → thread pool)
-    pcm_data = await loop.run_in_executor(None, convert_webm_to_pcm, audio_data)
-
-    if not pcm_data:
-        return ""
-
-    # Step 2: Vosk transcription (CPU-bound → thread pool)
-    transcript = await loop.run_in_executor(
-        None, _transcribe_vosk_sync, pcm_data, source_language
-    )
-
-    logger.info(f"Vosk [{source_language}]: {repr(transcript[:80])}")
-    return transcript
-
-
-# ─── Gemini: Translation only ─────────────────────────────────────────────────
-
-async def translate_with_gemini(
+async def translate_and_broadcast(
     transcript: str,
     source_language: str,
     target_language: str,
-) -> str:
-    """Translate transcript text using Gemini (text-only, fast)."""
+    session_id: str,
+) -> None:
+    """
+    Translate transcript via Gemini and push to UI.
+    Runs as a background asyncio task — never blocks transcript display.
+    """
     if not transcript.strip():
-        return ""
-    # No translation needed if same language
+        return
     if source_language.lower() == target_language.lower():
-        return transcript
+        # Same language — just echo the transcript as translation
+        await broadcast_to_ui(session_id, {
+            "type": "translation",
+            "text": transcript,
+            "targetLanguage": target_language,
+            "isFinal": True,
+            "sessionId": session_id,
+            "timestamp": time.time(),
+        })
+        return
     try:
         model = genai.GenerativeModel(GEMINI_MODEL)
         prompt = (
@@ -208,10 +140,18 @@ async def translate_with_gemini(
             f"{transcript}"
         )
         response = await model.generate_content_async(prompt)
-        return response.text.strip()
+        translation = response.text.strip()
+        if translation:
+            await broadcast_to_ui(session_id, {
+                "type": "translation",
+                "text": translation,
+                "targetLanguage": target_language,
+                "isFinal": True,
+                "sessionId": session_id,
+                "timestamp": time.time(),
+            })
     except Exception as e:
         logger.error(f"Gemini translation error: {e}")
-        return ""
 
 
 # ─── WebSocket: UI listener ───────────────────────────────────────────────────
@@ -237,20 +177,22 @@ async def ui_ws(websocket: WebSocket) -> None:
 @app.websocket("/ws/device")
 async def device_ws(websocket: WebSocket) -> None:
     """
+    Receives continuous raw PCM Int16 audio from the AudioWorklet frontend.
+
     First text message (JSON config):
     {
       "sessionId": "...",
       "sourceLanguage": "Hindi",
       "targetLanguage": "English",
-      "mimeType": "audio/webm"
+      "format": "pcm_s16le_16k"
     }
-    Subsequent binary messages: WebM/Opus audio chunks.
-    Text { "type": "stop" } to end session.
+    Subsequent binary messages: raw Int16 PCM at 16kHz mono.
+    Text { "type": "stop" } ends the session.
     """
     await websocket.accept()
 
     init_raw = await websocket.receive_text()
-    config = json.loads(init_raw)
+    config          = json.loads(init_raw)
     session_id      = config.get("sessionId", str(uuid.uuid4()))
     source_language = config.get("sourceLanguage", "English")
     target_language = config.get("targetLanguage", "English")
@@ -260,75 +202,120 @@ async def device_ws(websocket: WebSocket) -> None:
         f"source={source_language}, target={target_language}"
     )
 
+    # Resolve Vosk model (fallback to English if language not available)
+    model = _vosk_models.get(source_language) or _vosk_models.get("English")
+    if not model:
+        logger.error("No Vosk model available — closing connection")
+        await websocket.close()
+        return
+
+    # Create a PERSISTENT recognizer for this session — streaming!
+    rec = KaldiRecognizer(model, SAMPLE_RATE)
+    rec.SetWords(False)  # Disable per-word timestamps for speed
+
     full_transcript: list[str] = []
     full_translation: list[str] = []
+    last_partial    = ""
+    translation_tasks: set[asyncio.Task] = set()
 
     await broadcast_to_ui(
         session_id,
         {"type": "status", "status": "recording", "sessionId": session_id},
     )
 
-    async def handle_chunk(audio_chunk: bytes) -> None:
-        ts = time.time()
-        logger.info(f"Chunk — {len(audio_chunk)} bytes, session={session_id}")
-
-        # Step 1: Vosk transcription (offline, explicit language)
-        transcript = await transcribe_audio(audio_chunk, source_language)
-
-        if not transcript:
-            return
-
-        full_transcript.append(transcript)
-
-        # Step 2: Push transcript to UI immediately
-        await broadcast_to_ui(session_id, {
-            "type": "transcript",
-            "text": transcript,
-            "detectedLanguage": source_language,
-            "isFinal": True,
-            "sessionId": session_id,
-            "timestamp": ts,
-        })
-
-        # Step 3: Gemini translation (text-only, fast)
-        translation = await translate_with_gemini(
-            transcript, source_language, target_language
-        )
-
-        if translation:
-            full_translation.append(translation)
-            await broadcast_to_ui(session_id, {
-                "type": "translation",
-                "text": translation,
-                "targetLanguage": target_language,
-                "isFinal": True,
-                "sessionId": session_id,
-                "timestamp": time.time(),
-            })
+    def _vosk_accept(pcm_bytes: bytes):
+        """Run Vosk AcceptWaveform synchronously (CPU-bound)."""
+        is_final = rec.AcceptWaveform(pcm_bytes)
+        if is_final:
+            return True, json.loads(rec.Result()).get("text", "").strip()
+        else:
+            return False, json.loads(rec.PartialResult()).get("partial", "").strip()
 
     try:
-        pending_tasks: set[asyncio.Task] = set()
+        loop = asyncio.get_event_loop()
 
         while True:
             msg = await websocket.receive()
 
+            # ── Binary: raw PCM Int16 chunk ──
             if "bytes" in msg and msg["bytes"]:
-                task = asyncio.create_task(handle_chunk(msg["bytes"]))
-                pending_tasks.add(task)
-                task.add_done_callback(pending_tasks.discard)
+                pcm = msg["bytes"]
 
+                # Run Vosk in thread pool (CPU-bound, keeps event loop free)
+                is_final, text = await loop.run_in_executor(None, _vosk_accept, pcm)
+
+                if is_final and text:
+                    # Final result: push transcript + fire translation in background
+                    last_partial = ""
+                    full_transcript.append(text)
+                    logger.info(f"Final [{source_language}]: {repr(text[:60])}")
+
+                    await broadcast_to_ui(session_id, {
+                        "type": "transcript",
+                        "text": text,
+                        "detectedLanguage": source_language,
+                        "isFinal": True,
+                        "sessionId": session_id,
+                        "timestamp": time.time(),
+                    })
+
+                    # Translation is fire-and-forget — never blocks transcript
+                    task = asyncio.create_task(
+                        translate_and_broadcast(
+                            text, source_language, target_language, session_id
+                        )
+                    )
+                    translation_tasks.add(task)
+                    task.add_done_callback(translation_tasks.discard)
+
+                elif not is_final and text and text != last_partial:
+                    # Interim (partial) result — update UI in real-time
+                    last_partial = text
+                    await broadcast_to_ui(session_id, {
+                        "type": "transcript",
+                        "text": text,
+                        "detectedLanguage": source_language,
+                        "isFinal": False,
+                        "sessionId": session_id,
+                        "timestamp": time.time(),
+                    })
+
+            # ── Text: control messages ──
             elif "text" in msg:
-                if json.loads(msg["text"]).get("type") == "stop":
+                ctrl = json.loads(msg["text"])
+                if ctrl.get("type") == "stop":
                     logger.info(f"Stop — session={session_id}")
+
+                    # Flush remaining audio in Vosk buffer
+                    final_text = json.loads(rec.FinalResult()).get("text", "").strip()
+                    if final_text:
+                        full_transcript.append(final_text)
+                        await broadcast_to_ui(session_id, {
+                            "type": "transcript",
+                            "text": final_text,
+                            "detectedLanguage": source_language,
+                            "isFinal": True,
+                            "sessionId": session_id,
+                            "timestamp": time.time(),
+                        })
+                        task = asyncio.create_task(
+                            translate_and_broadcast(
+                                final_text, source_language, target_language, session_id
+                            )
+                        )
+                        translation_tasks.add(task)
+                        task.add_done_callback(translation_tasks.discard)
                     break
 
     except WebSocketDisconnect:
         logger.info(f"Device disconnected — session={session_id}")
 
     finally:
-        if pending_tasks:
-            await asyncio.gather(*pending_tasks, return_exceptions=True)
+        # Wait for pending translation tasks
+        if translation_tasks:
+            await asyncio.gather(*translation_tasks, return_exceptions=True)
 
+        # Persist session to S3
         try:
             from storage_service import save_session_to_s3
             if full_transcript:
@@ -338,7 +325,7 @@ async def device_ws(websocket: WebSocket) -> None:
                     " ".join(full_translation),
                     target_language,
                 )
-                logger.info(f"Session saved → S3: {key}")
+                logger.info(f"Saved to S3: {key}")
         except Exception as e:
             logger.warning(f"S3 save skipped: {e}")
 
@@ -352,16 +339,13 @@ async def device_ws(websocket: WebSocket) -> None:
 
 @app.get("/health")
 async def health() -> dict:
-    loaded = list(_vosk_models.keys())
     return {
         "status": "ok",
         "service": "clearscript-backend",
-        "version": "1.3.0",
-        "vosk_models_loaded": loaded,
+        "version": "1.4.0",
+        "vosk_models_loaded": list(_vosk_models.keys()),
     }
 
-
-# ─── Entry point ──────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
     import uvicorn
