@@ -231,81 +231,95 @@ async def device_ws(websocket: WebSocket) -> None:
         else:
             return False, json.loads(rec.PartialResult()).get("partial", "").strip()
 
-    try:
-        loop = asyncio.get_event_loop()
+    # ── Decouple reception from processing via asyncio.Queue ─────────────────
+    # Receive loop puts chunks in immediately; process loop drains without
+    # blocking the receive loop on CPU-bound Vosk work.
+    audio_queue: asyncio.Queue = asyncio.Queue()
+    _STOP = object()  # sentinel
+    loop = asyncio.get_event_loop()
 
+    async def _receive_loop() -> None:
+        """Never blocks on Vosk — just enqueues raw bytes."""
+        try:
+            while True:
+                msg = await websocket.receive()
+                if "bytes" in msg and msg["bytes"]:
+                    await audio_queue.put(msg["bytes"])
+                elif "text" in msg:
+                    if json.loads(msg["text"]).get("type") == "stop":
+                        logger.info(f"Stop signal — session={session_id}")
+                        await audio_queue.put(_STOP)
+                        break
+        except WebSocketDisconnect:
+            logger.info(f"Device disconnected — session={session_id}")
+            await audio_queue.put(_STOP)
+
+    async def _process_loop() -> None:
+        """Drains queue, runs Vosk in thread pool, broadcasts results."""
+        nonlocal last_partial
         while True:
-            msg = await websocket.receive()
+            chunk = await audio_queue.get()
 
-            # ── Binary: raw PCM Int16 chunk ──
-            if "bytes" in msg and msg["bytes"]:
-                pcm = msg["bytes"]
-
-                # Run Vosk in thread pool (CPU-bound, keeps event loop free)
-                is_final, text = await loop.run_in_executor(None, _vosk_accept, pcm)
-
-                if is_final and text:
-                    # Final result: push transcript + fire translation in background
-                    last_partial = ""
-                    full_transcript.append(text)
-                    logger.info(f"Final [{source_language}]: {repr(text[:60])}")
-
+            if chunk is _STOP:
+                # Flush remaining audio from Vosk's internal buffer
+                final_text = json.loads(rec.FinalResult()).get("text", "").strip()
+                if final_text:
+                    full_transcript.append(final_text)
                     await broadcast_to_ui(session_id, {
                         "type": "transcript",
-                        "text": text,
+                        "text": final_text,
                         "detectedLanguage": source_language,
                         "isFinal": True,
                         "sessionId": session_id,
                         "timestamp": time.time(),
                     })
-
-                    # Translation is fire-and-forget — never blocks transcript
                     task = asyncio.create_task(
                         translate_and_broadcast(
-                            text, source_language, target_language, session_id
+                            final_text, source_language, target_language, session_id
                         )
                     )
                     translation_tasks.add(task)
                     task.add_done_callback(translation_tasks.discard)
+                break
 
-                elif not is_final and text and text != last_partial:
-                    # Interim (partial) result — update UI in real-time
-                    last_partial = text
-                    await broadcast_to_ui(session_id, {
-                        "type": "transcript",
-                        "text": text,
-                        "detectedLanguage": source_language,
-                        "isFinal": False,
-                        "sessionId": session_id,
-                        "timestamp": time.time(),
-                    })
+            # CPU-bound Vosk work → thread pool, event loop stays free
+            is_final, text = await loop.run_in_executor(None, _vosk_accept, chunk)
 
-            # ── Text: control messages ──
-            elif "text" in msg:
-                ctrl = json.loads(msg["text"])
-                if ctrl.get("type") == "stop":
-                    logger.info(f"Stop — session={session_id}")
+            if is_final and text:
+                last_partial = ""
+                full_transcript.append(text)
+                logger.info(f"Final [{source_language}]: {repr(text[:60])}")
+                await broadcast_to_ui(session_id, {
+                    "type": "transcript",
+                    "text": text,
+                    "detectedLanguage": source_language,
+                    "isFinal": True,
+                    "sessionId": session_id,
+                    "timestamp": time.time(),
+                })
+                # Fire translation as background task — never delays transcript
+                task = asyncio.create_task(
+                    translate_and_broadcast(
+                        text, source_language, target_language, session_id
+                    )
+                )
+                translation_tasks.add(task)
+                task.add_done_callback(translation_tasks.discard)
 
-                    # Flush remaining audio in Vosk buffer
-                    final_text = json.loads(rec.FinalResult()).get("text", "").strip()
-                    if final_text:
-                        full_transcript.append(final_text)
-                        await broadcast_to_ui(session_id, {
-                            "type": "transcript",
-                            "text": final_text,
-                            "detectedLanguage": source_language,
-                            "isFinal": True,
-                            "sessionId": session_id,
-                            "timestamp": time.time(),
-                        })
-                        task = asyncio.create_task(
-                            translate_and_broadcast(
-                                final_text, source_language, target_language, session_id
-                            )
-                        )
-                        translation_tasks.add(task)
-                        task.add_done_callback(translation_tasks.discard)
-                    break
+            elif not is_final and text and text != last_partial:
+                last_partial = text
+                await broadcast_to_ui(session_id, {
+                    "type": "transcript",
+                    "text": text,
+                    "detectedLanguage": source_language,
+                    "isFinal": False,
+                    "sessionId": session_id,
+                    "timestamp": time.time(),
+                })
+
+    try:
+        # Run both loops concurrently — receive never waits for Vosk
+        await asyncio.gather(_receive_loop(), _process_loop())
 
     except WebSocketDisconnect:
         logger.info(f"Device disconnected — session={session_id}")

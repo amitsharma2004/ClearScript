@@ -8,7 +8,7 @@
  * Chunk size: 16000 samples = 1 second of audio
  */
 
-const CHUNK_SAMPLES = 16000; // 1s at 16kHz — tune down to 8000 for 0.5s if needed
+const CHUNK_SAMPLES = 4096; // ~256ms at 16kHz — fast partial results, no gaps
 
 class AudioProcessor extends AudioWorkletProcessor {
   constructor() {
