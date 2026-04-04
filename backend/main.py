@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 # ─── Gemini (translation only) ────────────────────────────────────────────────
 genai.configure(api_key=os.getenv("GEMINI_API_KEY", ""))
-GEMINI_MODEL = "gemini-2.0-flash-lite"  # 1500 req/day free tier (vs 20 for gemini-3-flash)
+GEMINI_MODEL = "gemini-2.0-flash-lite"  # 30 RPM / 1500 RPD free tier — no rate-limit delays
 
 # ─── Vosk models ──────────────────────────────────────────────────────────────
 BASE_DIR       = os.path.dirname(__file__)
@@ -141,46 +141,37 @@ async def translate_and_broadcast(
             "timestamp": time.time(),
         })
         return
-    model = genai.GenerativeModel(GEMINI_MODEL)
-    prompt = (
-        f"Translate this {source_language} text into {target_language}. "
-        f"Return ONLY the translated text — no labels, no explanations:\n\n"
-        f"{transcript}"
-    )
-    # Retry up to 3 times on 429 rate-limit with the server-suggested delay
-    for attempt in range(3):
-        try:
-            response = await model.generate_content_async(prompt)
-            translation = response.text.strip()
-            if translation:
-                if t_start is not None:
-                    gemini_ms = (time.time() - t_start) * 1000
-                    label = "final" if is_final else "partial"
-                    logger.info(
-                        f"[LATENCY] Translation ({label}): "
-                        f"transcript→translation={gemini_ms:.0f}ms"
-                    )
-                await broadcast_to_ui(session_id, {
-                    "type": event_type,
-                    "text": translation,
-                    "targetLanguage": target_language,
-                    "isFinal": is_final,
-                    "sessionId": session_id,
-                    "timestamp": time.time(),
-                })
-            return  # success
-        except Exception as e:
-            err_str = str(e)
-            if "429" in err_str and attempt < 2:
-                # Extract retry_delay seconds from the error if available
-                import re
-                m = re.search(r"retry_delay\s*\{\s*seconds:\s*(\d+)", err_str)
-                wait = int(m.group(1)) + 1 if m else (2 ** attempt) * 3
-                logger.warning(f"Gemini 429 rate-limit — waiting {wait}s (attempt {attempt+1})")
-                await asyncio.sleep(wait)
-            else:
-                logger.error(f"Gemini translation error: {e}")
-                return
+    try:
+        model = genai.GenerativeModel(GEMINI_MODEL)
+        prompt = (
+            f"Translate this {source_language} text into {target_language}. "
+            f"Return ONLY the translated text — no labels, no explanations:\n\n"
+            f"{transcript}"
+        )
+        response = await model.generate_content_async(prompt)
+        translation = response.text.strip()
+        if translation:
+            if t_start is not None:
+                gemini_ms = (time.time() - t_start) * 1000
+                label = "final" if is_final else "partial"
+                logger.info(
+                    f"[LATENCY] Translation ({label}): "
+                    f"transcript→translation={gemini_ms:.0f}ms"
+                )
+            await broadcast_to_ui(session_id, {
+                "type": event_type,
+                "text": translation,
+                "targetLanguage": target_language,
+                "isFinal": is_final,
+                "sessionId": session_id,
+                "timestamp": time.time(),
+            })
+    except Exception as e:
+        # Fail fast — never sleep inside a translation task (would back-pressure the UI)
+        if "429" in str(e):
+            logger.warning(f"Gemini rate-limit hit — skipping this translation chunk")
+        else:
+            logger.error(f"Gemini translation error: {e}")
 
 
 # ─── WebSocket: UI listener ───────────────────────────────────────────────────
