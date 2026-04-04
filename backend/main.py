@@ -1,5 +1,5 @@
 """
-ClearScript Backend v1.4.0
+ClearScript Backend v1.5.0
 
 Pipeline:
   Raw Int16 PCM (16kHz, from AudioWorklet) → Vosk streaming recognizer
@@ -74,7 +74,7 @@ def _load_vosk_models() -> None:
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.4.0")
+app = FastAPI(title="ClearScript Backend", version="1.5.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -114,6 +114,7 @@ async def translate_and_broadcast(
     source_language: str,
     target_language: str,
     session_id: str,
+    t_start: float | None = None,  # wall-clock time when translation was triggered
 ) -> None:
     """
     Translate transcript via Gemini and push to UI.
@@ -142,6 +143,9 @@ async def translate_and_broadcast(
         response = await model.generate_content_async(prompt)
         translation = response.text.strip()
         if translation:
+            if t_start is not None:
+                gemini_ms = (time.time() - t_start) * 1000
+                logger.info(f"[LATENCY] Translation: transcript→translation={gemini_ms:.0f}ms")
             await broadcast_to_ui(session_id, {
                 "type": "translation",
                 "text": translation,
@@ -243,14 +247,22 @@ async def device_ws(websocket: WebSocket) -> None:
         try:
             while True:
                 msg = await websocket.receive()
+                # Starlette sends {"type": "websocket.disconnect"} on close
+                if msg.get("type") == "websocket.disconnect":
+                    logger.info(f"Device disconnected (disconnect msg) — session={session_id}")
+                    await audio_queue.put(_STOP)
+                    break
                 if "bytes" in msg and msg["bytes"]:
-                    await audio_queue.put(msg["bytes"])
-                elif "text" in msg:
-                    if json.loads(msg["text"]).get("type") == "stop":
-                        logger.info(f"Stop signal — session={session_id}")
-                        await audio_queue.put(_STOP)
-                        break
-        except WebSocketDisconnect:
+                    await audio_queue.put((time.perf_counter(), msg["bytes"]))
+                elif "text" in msg and msg["text"]:
+                    try:
+                        if json.loads(msg["text"]).get("type") == "stop":
+                            logger.info(f"Stop signal — session={session_id}")
+                            await audio_queue.put(_STOP)
+                            break
+                    except (json.JSONDecodeError, AttributeError):
+                        pass
+        except (WebSocketDisconnect, RuntimeError):
             logger.info(f"Device disconnected — session={session_id}")
             await audio_queue.put(_STOP)
 
@@ -258,13 +270,14 @@ async def device_ws(websocket: WebSocket) -> None:
         """Drains queue, runs Vosk in thread pool, broadcasts results."""
         nonlocal last_partial
         while True:
-            chunk = await audio_queue.get()
+            item = await audio_queue.get()
 
-            if chunk is _STOP:
+            if item is _STOP:
                 # Flush remaining audio from Vosk's internal buffer
                 final_text = json.loads(rec.FinalResult()).get("text", "").strip()
                 if final_text:
                     full_transcript.append(final_text)
+                    t_broadcast = time.perf_counter()
                     await broadcast_to_ui(session_id, {
                         "type": "transcript",
                         "text": final_text,
@@ -275,20 +288,32 @@ async def device_ws(websocket: WebSocket) -> None:
                     })
                     task = asyncio.create_task(
                         translate_and_broadcast(
-                            final_text, source_language, target_language, session_id
+                            final_text, source_language, target_language, session_id,
+                            time.time(),
                         )
                     )
                     translation_tasks.add(task)
                     task.add_done_callback(translation_tasks.discard)
                 break
 
+            # Unpack chunk with its receive timestamp
+            t_received, chunk = item
+
             # CPU-bound Vosk work → thread pool, event loop stays free
+            t_vosk_start = time.perf_counter()
             is_final, text = await loop.run_in_executor(None, _vosk_accept, chunk)
+            t_vosk_done = time.perf_counter()
 
             if is_final and text:
                 last_partial = ""
                 full_transcript.append(text)
-                logger.info(f"Final [{source_language}]: {repr(text[:60])}")
+                t_broadcast = time.perf_counter()
+                latency_ms = (t_broadcast - t_received) * 1000
+                vosk_ms    = (t_vosk_done - t_vosk_start) * 1000
+                logger.info(
+                    f"[LATENCY] Final [{source_language}]: vosk={vosk_ms:.0f}ms "
+                    f"chunk→broadcast={latency_ms:.0f}ms | {repr(text[:60])}"
+                )
                 await broadcast_to_ui(session_id, {
                     "type": "transcript",
                     "text": text,
@@ -298,9 +323,11 @@ async def device_ws(websocket: WebSocket) -> None:
                     "timestamp": time.time(),
                 })
                 # Fire translation as background task — never delays transcript
+                t_translation_start = time.time()
                 task = asyncio.create_task(
                     translate_and_broadcast(
-                        text, source_language, target_language, session_id
+                        text, source_language, target_language, session_id,
+                        t_translation_start,
                     )
                 )
                 translation_tasks.add(task)
@@ -308,6 +335,10 @@ async def device_ws(websocket: WebSocket) -> None:
 
             elif not is_final and text and text != last_partial:
                 last_partial = text
+                latency_ms = (time.perf_counter() - t_received) * 1000
+                logger.debug(
+                    f"[LATENCY] Partial [{source_language}]: chunk→broadcast={latency_ms:.0f}ms"
+                )
                 await broadcast_to_ui(session_id, {
                     "type": "transcript",
                     "text": text,
@@ -356,7 +387,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "service": "clearscript-backend",
-        "version": "1.4.0",
+        "version": "1.5.0",
         "vosk_models_loaded": list(_vosk_models.keys()),
     }
 
