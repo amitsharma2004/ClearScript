@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 
 # ─── Gemini (translation only) ────────────────────────────────────────────────
 genai.configure(api_key=os.getenv("GEMINI_API_KEY", ""))
-GEMINI_MODEL = "gemini-3-flash-preview"
+GEMINI_MODEL = "gemini-2.0-flash-lite"  # 1500 req/day free tier (vs 20 for gemini-3-flash)
 
 # ─── Vosk models ──────────────────────────────────────────────────────────────
 BASE_DIR       = os.path.dirname(__file__)
@@ -141,33 +141,46 @@ async def translate_and_broadcast(
             "timestamp": time.time(),
         })
         return
-    try:
-        model = genai.GenerativeModel(GEMINI_MODEL)
-        prompt = (
-            f"Translate this {source_language} text into {target_language}. "
-            f"Return ONLY the translated text — no labels, no explanations:\n\n"
-            f"{transcript}"
-        )
-        response = await model.generate_content_async(prompt)
-        translation = response.text.strip()
-        if translation:
-            if t_start is not None:
-                gemini_ms = (time.time() - t_start) * 1000
-                label = "final" if is_final else "partial"
-                logger.info(
-                    f"[LATENCY] Translation ({label}): "
-                    f"transcript→translation={gemini_ms:.0f}ms"
-                )
-            await broadcast_to_ui(session_id, {
-                "type": event_type,
-                "text": translation,
-                "targetLanguage": target_language,
-                "isFinal": is_final,
-                "sessionId": session_id,
-                "timestamp": time.time(),
-            })
-    except Exception as e:
-        logger.error(f"Gemini translation error: {e}")
+    model = genai.GenerativeModel(GEMINI_MODEL)
+    prompt = (
+        f"Translate this {source_language} text into {target_language}. "
+        f"Return ONLY the translated text — no labels, no explanations:\n\n"
+        f"{transcript}"
+    )
+    # Retry up to 3 times on 429 rate-limit with the server-suggested delay
+    for attempt in range(3):
+        try:
+            response = await model.generate_content_async(prompt)
+            translation = response.text.strip()
+            if translation:
+                if t_start is not None:
+                    gemini_ms = (time.time() - t_start) * 1000
+                    label = "final" if is_final else "partial"
+                    logger.info(
+                        f"[LATENCY] Translation ({label}): "
+                        f"transcript→translation={gemini_ms:.0f}ms"
+                    )
+                await broadcast_to_ui(session_id, {
+                    "type": event_type,
+                    "text": translation,
+                    "targetLanguage": target_language,
+                    "isFinal": is_final,
+                    "sessionId": session_id,
+                    "timestamp": time.time(),
+                })
+            return  # success
+        except Exception as e:
+            err_str = str(e)
+            if "429" in err_str and attempt < 2:
+                # Extract retry_delay seconds from the error if available
+                import re
+                m = re.search(r"retry_delay\s*\{\s*seconds:\s*(\d+)", err_str)
+                wait = int(m.group(1)) + 1 if m else (2 ** attempt) * 3
+                logger.warning(f"Gemini 429 rate-limit — waiting {wait}s (attempt {attempt+1})")
+                await asyncio.sleep(wait)
+            else:
+                logger.error(f"Gemini translation error: {e}")
+                return
 
 
 # ─── WebSocket: UI listener ───────────────────────────────────────────────────
@@ -234,7 +247,7 @@ async def device_ws(websocket: WebSocket) -> None:
     last_partial             = ""
     last_translated_partial  = ""          # last partial text sent to Gemini
     last_translation_time    = 0.0         # wall-clock of last Gemini partial call
-    PARTIAL_TRANSLATION_DEBOUNCE = 0.4     # seconds — min gap between partial Gemini calls
+    PARTIAL_TRANSLATION_DEBOUNCE = 1.5     # seconds — min gap between partial Gemini calls
     PARTIAL_MIN_CHARS            = 5       # skip very short partials
     translation_tasks: set[asyncio.Task] = set()
 
