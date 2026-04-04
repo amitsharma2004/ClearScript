@@ -1,14 +1,13 @@
 """
-ClearScript Backend v1.8.0
+ClearScript Backend v1.9.0
 
 Three fully decoupled pipelines (zero coupling):
 
   Pipeline 1 — Audio capture:
     AudioWorklet (browser):
-      - Noise gate: RMS < -20 dBFS chunks are dropped (silence skipped)
-      - µ-law (G.711) encode: Float32 → Uint8 (halves WebSocket payload)
+      - Noise gate: RMS < -40 dBFS chunks dropped (true silence only)
+      - Float32 → Int16 PCM (full range — required for Vosk VAD)
     WebSocket binary → asyncio.Queue (never blocks receive loop)
-    Backend: µ-law decode Uint8 → Int16 PCM before Vosk
 
   Pipeline 2 — Transcription (< 500ms):
     Queue → Vosk in thread pool → partial/final transcript → broadcast immediately
@@ -125,7 +124,7 @@ def _load_vosk_models() -> None:
 
 
 # ─── App ──────────────────────────────────────────────────────────────────────
-app = FastAPI(title="ClearScript Backend", version="1.8.0")
+app = FastAPI(title="ClearScript Backend", version="1.9.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -331,9 +330,8 @@ async def device_ws(websocket: WebSocket) -> None:
                     await audio_queue.put(_STOP)
                     break
                 if "bytes" in msg and msg["bytes"]:
-                    # Decode µ-law Uint8 → Int16 PCM before queuing for Vosk
-                    pcm16 = mulaw_to_pcm16(msg["bytes"])
-                    await audio_queue.put((time.perf_counter(), pcm16))
+                    # Raw Int16 PCM — pass directly to Vosk queue
+                    await audio_queue.put((time.perf_counter(), msg["bytes"]))
                 elif "text" in msg and msg["text"]:
                     try:
                         if json.loads(msg["text"]).get("type") == "stop":
@@ -492,7 +490,7 @@ async def health() -> dict:
     return {
         "status": "ok",
         "service": "clearscript-backend",
-        "version": "1.8.0",
+        "version": "1.9.0",
         "vosk_models_loaded": list(_vosk_models.keys()),
     }
 
